@@ -153,6 +153,47 @@ function dbSend(method, path, body, cb){
   try{ fetch(url,{method:m,headers:{"Content-Type":"application/json"},body:JSON.stringify({fields:fsFields(body)})}).then(function(r){return r.json();}).then(function(j){if(cb)cb(j);}).catch(function(){}); }catch(e){}
 }
 function errosTotal(){var t=0;for(var k in state.tries)t+=state.tries[k]||0;return t;}
+var SYNC = !!PROJECT_ID && location.search.indexOf("livre") < 0;
+var pollT = null;
+function estadoUrl(){return "https://firestore.googleapis.com/v1/projects/"+PROJECT_ID+"/databases/(default)/documents/controle/estado";}
+function pollEstado(){
+  if (document.hidden) return;
+  fetch(estadoUrl()+"?t="+Date.now()).then(function(r){return r.json();}).then(function(d){
+    var f = d && d.fields, sl = (f && f.slide && f.slide.integerValue !== undefined) ? parseInt(f.slide.integerValue, 10) : -1, rv = !!(f && f.rev && f.rev.booleanValue);
+    applySync(sl, rv);
+  }).catch(function(){});
+}
+function startPoll(){ if (pollT) clearInterval(pollT); pollEstado(); pollT = setInterval(pollEstado, 5000); }
+function fv(f,k){var x=f&&f[k];if(!x)return 0;if(x.integerValue!==undefined)return Number(x.integerValue);return 0;}
+function dur(ms){var t=Math.round(ms/1000),m=Math.floor(t/60),s=t%60;return m+":"+(s<10?"0":"")+s;}
+function carregaResultado(){
+  fetch(fsBase()+"?pageSize=300").then(function(r){return r.json();}).then(function(d){
+    var arr=[];(d.documents||[]).forEach(function(doc){var f=doc.fields||{};if(f.concluiu&&f.concluiu.booleanValue&&f.nome){arr.push({id:doc.name.split("/").pop(),nome:f.nome.stringValue,erros:fv(f,"erros"),t:fv(f,"fim")-fv(f,"inicio")});}});
+    arr.sort(function(a,b){return a.erros-b.erros||a.t-b.t;});
+    var pos=-1;arr.forEach(function(x,i){if(x.id===state.key)pos=i;});
+    state.result={top:arr.slice(0,3),pos:pos,total:arr.length,me:pos>=0?arr[pos]:null};
+    go(SCENES.length, "result");
+  }).catch(function(){state.syncSlide=-3;});
+}
+function applySync(sl, rv){
+  var v = state.view;
+  if (v === "intro") return;
+  if (sl < 0) { if (v !== "wait" && v !== "end" && v !== "endtxt" && v !== "review") go(-1, "wait"); state.syncSlide = -1; return; }
+  if (sl >= 12) { if (state.syncSlide !== 12) { state.syncSlide = 12; carregaResultado(); } return; }
+  if (sl !== state.syncSlide) {
+    if ((v === "end" || v === "endtxt" || v === "review") && sl === 11) { state.syncSlide = sl; return; }
+    if (v === "review") return;
+    state.syncSlide = sl; state.syncRev = rv;
+    if (sl === 0) go(-1, "cover");
+    else if (sl >= 11) { finishNow(); go(SCENES.length, "end"); }
+    else { var si = (sl - 1) >> 1; go(si, (sl % 2 === 1) ? "scene" : "quiz"); }
+    return;
+  }
+  if (rv && !state.syncRev) {
+    state.syncRev = true;
+    if (v === "quiz" || v === "wrong" || v === "wrongtxt") go(state.i, "right");
+  } else if (!rv) state.syncRev = false;
+}
 var state = { i:-1, view:"cover", order:{}, tries:{}, last:null, name:"", key:null };
 function esc(x){return String(x).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
 function teamHtml(){return '<p class="team"><b>'+PALESTRANTE+"</b></p>";}
@@ -172,14 +213,14 @@ function cont(label){ return '<div class="cont gut"><button class="btn" data-act
 function render() {
   var s = SCENES[state.i], html = "", v = state.view;
   if (v === "cover") {
-    html = picHtml("abertura", "Desafio do plantão", cont("Continuar"));
+    html = picHtml("abertura", "Desafio do plantão", SYNC ? "" : cont("Continuar"));
   } else if (v === "intro") {
     html = txt('<p class="eyebrow">Atividade de encerramento</p><h1>Desafio do plantão</h1>' +
       '<p class="cap"><b>Estudo de situações práticas.</b> Leia cada situação e identifique a natureza do fato, o registro cabível e a providência inicial. Considere os protocolos institucionais aplicáveis.</p>' +
       '<label class="cap" for="nome"><b>Digite seu nome para começar</b></label><input class="inp" id="nome" type="text" autocomplete="name" placeholder="Seu nome" maxlength="60" value="' + esc(state.name) + '">' +
       '<button class="btn" data-act="start" id="go"' + (state.name.trim() ? "" : " disabled") + '>Começar</button>' + teamHtml());
   } else if (v === "scene") {
-    html = picHtml(s.img, s.t, cont("Continuar"), true, state.i);
+    html = picHtml(s.img, s.t, SYNC ? "" : cont("Continuar"), true, state.i);
   } else if (v === "quiz") {
     if (!state.order[state.i]) {
       var arr = [-1, 0, 1]; for (var k = arr.length - 1; k > 0; k--) { var j = Math.floor(Math.random() * (k + 1)), t = arr[k]; arr[k] = arr[j]; arr[j] = t; }
@@ -191,7 +232,15 @@ function render() {
     });
     html = txt('<p class="eyebrow">Situação ' + (state.i + 1) + " de " + SCENES.length + "</p><h2>" + s.t + '</h2><p class="cap">' + s.narr + "</p><h2>" + s.q + '</h2><div class="opts">' + opts + "</div>");
   } else if (v === "right") {
-    html = txt('<span class="pill good">Resposta certa</span><h2>' + s.t + "</h2><p>" + s.why + '</p><button class="btn" data-act="next">' + (state.i < SCENES.length - 1 ? "Próxima situação" : "Finalizar") + "</button>");
+    html = txt('<span class="pill good">Resposta certa</span><h2>' + s.t + "</h2><p>" + s.why + '</p>' + (SYNC ? '<p class="cap"><b>Aguarde.</b> A próxima etapa abre quando a Roberta avançar.</p>' : '<button class="btn" data-act="next">' + (state.i < SCENES.length - 1 ? "Próxima situação" : "Finalizar") + "</button>"));
+  } else if (v === "result") {
+    var R = state.result || {top:[],pos:-1,total:0}, medals = ["1º","2º","3º"];
+    var tp = R.top.map(function(x,i){return '<div class="item"><b>' + medals[i] + " " + esc(x.nome) + '</b><p class="cap">' + x.erros + " erro(s) · " + dur(x.t) + "</p></div>";}).join("");
+    var me = R.me ? '<div class="banner" style="background:var(--good-bg);color:var(--good)">Seu lugar: ' + (R.pos + 1) + "º de " + R.total + " · " + R.me.erros + " erro(s) · " + dur(R.me.t) + "</div>" : '<div class="banner">Você não concluiu o desafio a tempo.</div>';
+    html = txt('<p class="eyebrow">Resultado final</p><h2>' + (R.top[0] ? "Vencedor: " + esc(R.top[0].nome) : "Desafio encerrado") + '</h2>' + me + tp +
+      '<button class="btn" data-act="review">Conferir respostas</button>');
+  } else if (v === "wait") {
+    html = txt('<p class="eyebrow">Tudo certo</p><h2>Aguarde, ' + esc(state.name) + '</h2><p class="cap">O desafio começa quando a Roberta iniciar a história. Deixe esta tela aberta: ela muda sozinha.</p>');
   } else if (v === "wrong") {
     html = picHtml("errado", "Resposta incorreta", cont("Continuar"), true, state.i);
   } else if (v === "wrongtxt") {
@@ -215,7 +264,7 @@ function render() {
   app.innerHTML = html;
   app.scrollTop = 0;
   app.className = "screen v-" + v;
-  if (v !== "cover") app.insertAdjacentHTML("afterbegin", '<div class="bk"><button class="back" data-act="prev" aria-label="Voltar"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button></div>');
+  if (v !== "cover" && !(SYNC && ["intro","wait","scene","quiz","right","wrong","wrongtxt","end","result"].indexOf(v) >= 0)) app.insertAdjacentHTML("afterbegin", '<div class="bk"><button class="back" data-act="prev" aria-label="Voltar"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button></div>');
   if (v === "wrong") { void app.offsetWidth; app.classList.add("erro"); if (navigator.vibrate) { try { navigator.vibrate([90, 40, 90, 40, 120]); } catch (e) {} } }
   if (v === "end") setTimeout(function () { confetti(document.getElementById("conf")); }, 60);
 }
@@ -230,7 +279,7 @@ function goPrev() {
   else if (v === "wrongtxt") go(i, "wrong");
   else if (v === "end") go(SCENES.length - 1, "right");
   else if (v === "endtxt") go(SCENES.length, "end");
-  else if (v === "review") go(SCENES.length, "endtxt");
+  else if (v === "review") go(SCENES.length, (SYNC && state.result) ? "result" : "endtxt");
   else go(-1, "cover");
 }
 var NEXTV = { cover:"intro", scene:"quiz", wrong:"wrongtxt", end:"endtxt" };
@@ -238,7 +287,7 @@ function startNow(){
   var n = state.name.trim(); if (!n) return;
   state.name = n; state.key = null;
   dbSend("POST", "", { nome:n, inicio:Date.now(), concluiu:false, erros:0 }, function(j){ if (j && j.name) state.key = j.name.split("/").pop(); });
-  go(0, "scene");
+  if (SYNC) { state.syncSlide = -2; go(-1, "wait"); startPoll(); } else go(0, "scene");
 }
 function sendErros(){ if (!state.key) return; var o = {}; SCENES.forEach(function (x, n) { o["s" + (n + 1)] = state.tries[n] || 0; }); dbSend("PATCH", state.key, { erros:errosTotal(), porSituacao:o }); }
 function finishNow(){ if (state.key) { var o = {}; SCENES.forEach(function (x, n) { o["s" + (n + 1)] = state.tries[n] || 0; }); dbSend("PATCH", state.key, { concluiu:true, erros:errosTotal(), porSituacao:o, fim:Date.now() }); } }
@@ -261,7 +310,7 @@ app.addEventListener("click", function (e) {
   else if (a === "next") { if (state.i < SCENES.length - 1) go(state.i + 1, "scene"); else { finishNow(); go(SCENES.length, "end"); } }
   else if (a === "review") go(SCENES.length, "review");
   else if (a === "prev") goPrev();
-  else if (a === "restart") { state.order = {}; state.tries = {}; state.name = ""; state.key = null; go(-1, "cover"); }
+  else if (a === "restart") { state.order = {}; state.tries = {}; state.name = ""; state.key = null; state.syncSlide = -2; if (pollT) { clearInterval(pollT); pollT = null; } go(-1, SYNC ? "intro" : "cover"); }
 });
 
 function confetti(cv) {
@@ -287,6 +336,7 @@ function confetti(cv) {
     });
   })();
 }
+if (SYNC) state.view = "intro";
 render();
 </script>
 </body>
